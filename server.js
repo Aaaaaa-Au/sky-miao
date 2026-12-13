@@ -1,63 +1,168 @@
-const http=require('http'),fs=require('fs'),path=require('path');
-const files={'/':'index.html','/index.html':'index.html','/events.json':'events.json'};
-const crypto=require('crypto');
-let pool=null,ready=null;
-if(process.env.DATABASE_URL){const {Pool}=require('pg');pool=new Pool({connectionString:process.env.DATABASE_URL,max:5});pool.on('error',e=>console.error('db',e.message))}
-function init(){
-  if(!ready)ready=pool.query('CREATE TABLE IF NOT EXISTS users(id SERIAL PRIMARY KEY,name TEXT UNIQUE NOT NULL,pass TEXT NOT NULL,token TEXT,created TIMESTAMPTZ DEFAULT now())').catch(e=>{ready=null;throw e});
-  return ready;
+const express = require('express');
+const crypto = require('crypto');
+
+const app = express();
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+
+// 從環境變數讀取 KV 設定（若未設則使用截圖中的預設值）
+const KV_URL = process.env.KV_URL || 'https://kv.altare.global';
+const KV_NAMESPACE = process.env.KV_NAMESPACE || 'ns_ad397a50276d88be9d83';
+const KV_TOKEN = process.env.KV_TOKEN;
+
+// 密碼加密（scrypt + 隨機鹽值，避免明文存密碼）
+function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${hash}`;
 }
-const scrypt=(p,salt)=>new Promise((ok,no)=>crypto.scrypt(p,salt,64,(e,k)=>e?no(e):ok(k)));
-const sha=t=>crypto.createHash('sha256').update(t).digest('hex');
-const tries=new Map();setInterval(()=>tries.clear(),600000).unref();
-async function api(req,res,url){
-  const send=(code,obj)=>{res.writeHead(code,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(obj))};
-  try{
-    if(req.method!=='POST')return send(405,{error:'方法不支持'});
-    if(!pool)return send(503,{error:'数据库还没有配置'});
-    let body='';
-    for await(const c of req){body+=c;if(body.length>2000)return send(413,{error:'内容太长'})}
-    const d=JSON.parse(body||'{}');
-    await init();
-    if(url==='/api/register'||url==='/api/login'){
-      const ip=String(req.headers['x-forwarded-for']||req.socket.remoteAddress).split(',')[0];
-      const n=(tries.get(ip)||0)+1;tries.set(ip,n);
-      if(n>30)return send(429,{error:'尝试太多次，请稍后再试'});
-      const name=String(d.name||'').trim(),pw=String(d.password||'');
-      if(!/^[A-Za-z0-9_\u4e00-\u9fff]{2,16}$/.test(name))return send(400,{error:'用户名为 2～16 位中文、字母、数字或下划线'});
-      if(pw.length<6||pw.length>64)return send(400,{error:'密码为 6～64 位'});
-      const token=crypto.randomBytes(32).toString('hex');
-      if(url==='/api/register'){
-        const salt=crypto.randomBytes(16).toString('hex'),hash=(await scrypt(pw,salt)).toString('hex');
-        const r=await pool.query('INSERT INTO users(name,pass,token) VALUES($1,$2,$3) ON CONFLICT(name) DO NOTHING',[name,salt+':'+hash,sha(token)]);
-        if(!r.rowCount)return send(409,{error:'这个用户名已经有人用了'});
-      }else{
-        const u=(await pool.query('SELECT pass FROM users WHERE name=$1',[name])).rows[0];
-        const [salt,hash]=u?u.pass.split(':'):['x','00'.repeat(64)];
-        const k=await scrypt(pw,salt);
-        if(!crypto.timingSafeEqual(k,Buffer.from(hash,'hex'))||!u)return send(401,{error:'用户名或密码错误'});
-        await pool.query('UPDATE users SET token=$1 WHERE name=$2',[sha(token),name]);
-      }
-      return send(200,{name,token});
-    }
-    if(url==='/api/delete'){
-      const r=await pool.query('DELETE FROM users WHERE token=$1',[sha(String(d.token||''))]);
-      return r.rowCount?send(200,{ok:true}):send(401,{error:'请重新登录'});
-    }
-    send(404,{error:'接口不存在'});
-  }catch(e){console.error(e.message);send(500,{error:'服务器出错了，请稍后再试'})}
+
+function verifyPassword(password, stored) {
+  const [salt, key] = stored.split(':');
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  return key === hash;
 }
-http.createServer((req,res)=>{
-  const url=req.url.split('?')[0];
-  if(url==='/health'){res.end('ok');return}
-  if(url.startsWith('/api/'))return api(req,res,url);
-  let name=files[url];
-  if(!name){try{const f=decodeURIComponent(url.slice(1));if(/^[^\/\\]+\.(jpg|png)$/.test(f))name=f}catch(e){}}
-  if(!name){res.statusCode=404;return res.end('Not found')}
-  fs.readFile(path.join(__dirname,name),(err,data)=>{
-    if(err){res.statusCode=404;return res.end('Not found')}
-    res.setHeader('Content-Type',name.endsWith('.json')?'application/json; charset=utf-8':name.endsWith('.jpg')?'image/jpeg':name.endsWith('.png')?'image/png':'text/html; charset=utf-8');
-    res.setHeader('Cache-Control','no-cache');
-    res.end(data);
+
+// 組合 KV API 網址
+function getKvUrl(username) {
+  const safeKey = encodeURIComponent(`user:${username.trim().toLowerCase()}`);
+  return `${KV_URL}/v1/ns/${KV_NAMESPACE}/values/${safeKey}`;
+}
+
+function getHeaders() {
+  return {
+    Authorization: `Bearer ${KV_TOKEN}`,
+    'Content-Type': 'application/json'
+  };
+}
+
+// 讀取用戶資料
+async function getUser(username) {
+  const res = await fetch(getKvUrl(username), { headers: getHeaders() });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`KV 讀取失敗 (${res.status})`);
+  const text = await res.text();
+  return text ? JSON.parse(text) : null;
+}
+
+// 寫入用戶資料
+async function saveUser(username, data) {
+  const res = await fetch(getKvUrl(username), {
+    method: 'PUT',
+    headers: getHeaders(),
+    body: JSON.stringify(data)
   });
-}).listen(process.env.PORT||3000,'0.0.0.0');
+  if (!res.ok) throw new Error(`KV 寫入失敗 (${res.status})`);
+}
+
+// 首頁：內建極簡註冊與登入畫面
+app.get('/', (req, res) => {
+  res.send(`<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sky 帳號系統</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #111; color: #fff; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }
+    .card { background: #1e1e1e; padding: 28px; border-radius: 12px; width: 320px; box-shadow: 0 8px 24px rgba(0,0,0,0.4); }
+    h2 { margin-top: 0; text-align: center; }
+    input { width: 100%; padding: 10px; margin: 8px 0; border-radius: 6px; border: 1px solid #333; background: #2a2a2a; color: #fff; box-sizing: border-box; }
+    .btns { display: flex; gap: 10px; margin-top: 12px; }
+    button { flex: 1; padding: 10px; border: none; border-radius: 6px; cursor: pointer; font-weight: bold; }
+    .login { background: #3b82f6; color: white; }
+    .reg { background: #10b981; color: white; }
+    #msg { margin-top: 14px; text-align: center; font-size: 14px; min-height: 20px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>帳號登入 / 註冊</h2>
+    <input id="username" placeholder="輸入帳戶名" autocomplete="username" />
+    <input id="password" type="password" placeholder="輸入密碼" autocomplete="current-password" />
+    <div class="btns">
+      <button class="login" onclick="submitAuth('/api/login')">登入</button>
+      <button class="reg" onclick="submitAuth('/api/register')">註冊</button>
+    </div>
+    <div id="msg"></div>
+  </div>
+  <script>
+    async function submitAuth(url) {
+      const username = document.getElementById('username').value.trim();
+      const password = document.getElementById('password').value;
+      const msg = document.getElementById('msg');
+      if (!username || !password) {
+        msg.style.color = '#f87171';
+        msg.textContent = '請輸入帳戶名和密碼';
+        return;
+      }
+      msg.style.color = '#aaa';
+      msg.textContent = '處理中...';
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username, password })
+        });
+        const data = await res.json();
+        msg.style.color = data.ok ? '#34d399' : '#f87171';
+        msg.textContent = data.message;
+      } catch (e) {
+        msg.style.color = '#f87171';
+        msg.textContent = '連線錯誤';
+      }
+    }
+  </script>
+</body>
+</html>`);
+});
+
+// 註冊 API
+app.post('/api/register', async (req, res) => {
+  try {
+    const { username, password } = req.body;
+    if (!username || !password || username.trim().length < 2 || password.length < 4) {
+      return res.status(400).json({ ok: false, message: '帳戶名至少 2 字，密碼至少 4 字' });
+    }
+
+    const existing = await getUser(username);
+    if (existing) {
+      return res.status(409).json({ ok: false, message: '此帳戶名已被註冊' });
+    }
+
+    await saveUser(username, {
+      username: username.trim(),
+      passwordHash: hashPassword(password),
+      createdAt: new Date().toISOString()
+    });
+
+    res.json({ ok: true, message: `註冊成功！歡迎 ${username.trim()}` });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ ok: false, message: '伺服器錯誤，請檢查 KV 設定' });
+  }
+});
+
+// 登入 API
+app.post('/api/login', async (req, res) => {
+  try {
+    const { username, password } = req.body;
+    if (!username || !password) {
+      return res.status(400).json({ ok: false, message: '請輸入帳戶名和密碼' });
+    }
+
+    const user = await getUser(username);
+    if (!user || !verifyPassword(password, user.passwordHash)) {
+      return res.status(401).json({ ok: false, message: '帳戶名或密碼錯誤' });
+    }
+
+    res.json({ ok: true, message: `登入成功！歡迎回來，${user.username}` });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ ok: false, message: '伺服器錯誤，請檢查 KV 設定' });
+  }
+});
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => {
+  console.log(`Server running on port ${PORT}`);
+});
