@@ -15,13 +15,13 @@ const tries=new Map(),sent=new Map();let day='',total=0;
 const codeKey=n=>'code-'+Buffer.from(n).toString('hex');
 const isMail=n=>n.length<=80&&/^[^\s@<>,;"']+@[^\s@<>,;"']+\.[A-Za-z]{2,}$/.test(n);
 async function sendCode(email){
-  const key=process.env.BREVO_API_KEY||await kv('GET','BREVO_API_KEY'),from=process.env.SENDER_EMAIL||await kv('GET','SENDER_EMAIL');
-  if(!key||!from)throw new Error('mail not configured');
+  const hook=process.env.MAIL_URL||await kv('GET','MAIL_URL'),secret=process.env.MAIL_SECRET||await kv('GET','MAIL_SECRET');
+  if(!hook||!secret)throw new Error('mail not configured');
   const code=String(crypto.randomInt(100000,1000000));
   await kv('PUT',codeKey(email),JSON.stringify({h:sha(code),exp:Date.now()+600000,n:0}));
-  const r=await fetch('https://api.brevo.com/v3/smtp/email',{method:'POST',headers:{'api-key':key.trim(),'content-type':'application/json'},
-    body:JSON.stringify({sender:{email:from.trim(),name:'光遇小助手'},to:[{email}],subject:'光遇小助手验证码',textContent:`你的验证码是 ${code}，10 分钟内有效。如果不是你本人操作，请忽略。`})});
-  if(!r.ok)throw new Error('brevo '+r.status+' '+(await r.text()).slice(0,200));
+  const r=await fetch(hook.trim(),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({secret:secret.trim(),to:email,code})});
+  const out=await r.text();
+  if(out.trim()!=='ok')throw new Error('mail '+r.status+' '+out.slice(0,200));
 }
 async function checkCode(email,code){
   const raw=await kv('GET',codeKey(email)),c=raw?JSON.parse(raw):null;
@@ -48,7 +48,7 @@ async function api(req,res,url){
         const today=new Date().toISOString().slice(0,10);if(today!==day){day=today;total=0;sent.clear()}
         const last=sent.get(name)||{t:0,n:0};
         if(Date.now()-last.t<60000)return send(429,{error:'请 1 分钟后再获取'});
-        if(last.n>=5||total>=250)return send(429,{error:'今天发送次数已达上限'});
+        if(last.n>=5||total>=90)return send(429,{error:'今天发送次数已达上限'});
         sent.set(name,{t:Date.now(),n:last.n+1});total++;
         await sendCode(name);
         return send(200,{ok:true});
